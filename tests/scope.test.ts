@@ -65,6 +65,21 @@ describe("admitPath", () => {
     expect(traversal.ok).toBe(false);
   });
 
+  it("admits the project root itself as a directory target", () => {
+    const dir = project();
+    initGitRepo(dir);
+    writeFile(dir, "src/a.ts", "a");
+    const result = resolveProjectScope(dir);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const root = admitPath(result.scope, ".");
+    expect(root.ok).toBe(true);
+    if (root.ok) {
+      expect(root.relative).toBe(".");
+      expect(root.absolute).toBe(fs.realpathSync(dir));
+    }
+  });
+
   it("rejects symlinks that point outside the project", () => {
     const dir = project();
     initGitRepo(dir);
@@ -118,5 +133,26 @@ describe("walkScope", () => {
     expect(seen).toContain("src/b.ts");
     expect(seen).not.toContain(".env");
     expect(seen.some((entry) => entry.startsWith("linkdir"))).toBe(false);
+  });
+
+  it("stops walking when the abort signal fires", () => {
+    const dir = project();
+    initGitRepo(dir);
+    for (let i = 0; i < 20; i++) writeFile(dir, `src/file-${i}.ts`, "x");
+    const result = resolveProjectScope(dir);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const controller = new AbortController();
+    const seen: string[] = [];
+    const walk = walkScope(result.scope, dir, {
+      deadline: Date.now() + 5000,
+      signal: controller.signal,
+      onEntry: (entry) => {
+        seen.push(entry.relative);
+        controller.abort();
+      },
+    });
+    expect(walk.aborted).toBe(true);
+    expect(seen.length).toBe(1);
   });
 });

@@ -133,9 +133,6 @@ export function admitPath(scope: ProjectScope, inputPath: string): Admission {
   if (relative === undefined) {
     return { ok: false, reason: `路径在项目范围之外：${inputPath}` };
   }
-  if (relative === ".") {
-    return { ok: false, reason: "不能直接访问项目根目录本身" };
-  }
   if (isDeniedRelative(relative)) {
     return { ok: false, reason: `文件被排除：${relative}` };
   }
@@ -153,16 +150,25 @@ export interface WalkEntry {
  * Walk admitted entries under a directory without following symlinks.
  * Stops when the time budget is exhausted.
  */
+export interface WalkResult {
+  timedOut: boolean;
+  aborted: boolean;
+}
+
 export function walkScope(
   scope: ProjectScope,
   startDirectory: string,
-  options: { deadline: number; onEntry: (entry: WalkEntry) => boolean | void; directoriesOnly?: boolean },
-): { root: string; timedOut: boolean } {
-  const root = startDirectory;
+  options: { deadline: number; onEntry: (entry: WalkEntry) => boolean | void; signal?: AbortSignal },
+): WalkResult {
   const stack: string[] = [startDirectory];
   let timedOut = false;
+  let aborted = false;
 
   while (stack.length > 0) {
+    if (options.signal?.aborted) {
+      aborted = true;
+      break;
+    }
     if (Date.now() > options.deadline) {
       timedOut = true;
       break;
@@ -177,6 +183,10 @@ export function walkScope(
     entries.sort((a, b) => a.name.localeCompare(b.name));
 
     for (const entry of entries) {
+      if (options.signal?.aborted) {
+        aborted = true;
+        break;
+      }
       const absolute = path.join(current, entry.name);
       const relative = toRelative(scope.root, absolute);
       if (relative === undefined) continue;
@@ -184,17 +194,15 @@ export function walkScope(
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
         stack.push(absolute);
-        if (options.directoriesOnly) {
-          if (options.onEntry({ absolute, relative, kind: "directory" }) === false) break;
-        }
         continue;
       }
       if (!entry.isFile()) continue;
       if (options.onEntry({ absolute, relative, kind: "file" }) === false) break;
     }
+    if (aborted) break;
   }
 
-  return { root, timedOut };
+  return { timedOut, aborted };
 }
 
 /** True when the entry is a regular readable file (rejects devices, pipes, sockets). */
