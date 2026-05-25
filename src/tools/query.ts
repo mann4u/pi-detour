@@ -9,7 +9,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import { Type } from "typebox";
-import { DEFAULT_LIMITS, type DetourLimits, type ToolName } from "../types.ts";
+import { DEFAULT_LIMITS, type DetourLimits } from "../types.ts";
 import {
   admitPath,
   isDeniedRelative,
@@ -60,22 +60,115 @@ function isBinary(buffer: Buffer): boolean {
   return false;
 }
 
+/** True when a file's identity or modification state differs between two stats. */
+export function fileIdentityChanged(
+  before: Pick<fs.Stats, "dev" | "ino" | "size" | "mtimeMs" | "birthtimeMs">,
+  after: Pick<fs.Stats, "dev" | "ino" | "size" | "mtimeMs" | "birthtimeMs">,
+): boolean {
+  return (
+    before.dev !== after.dev ||
+    before.ino !== after.ino ||
+    before.size !== after.size ||
+    before.mtimeMs !== after.mtimeMs ||
+    before.birthtimeMs !== after.birthtimeMs
+  );
+}
+
+export interface ReadRangeResult {
+  ok: boolean;
+  error?: string;
+  text?: string;
+  startLine?: number;
+  lines?: number;
+  totalLines?: number;
+  truncated?: boolean;
+  beyondEnd?: boolean;
+}
+
+export interface ReadFileDeps {
+  statSync: typeof fs.statSync;
+  readFileSync: typeof fs.readFileSync;
+}
+
+/**
+ * Read a bounded line range from a regular file and discard the result when
+ * the file identity changes between the before/after stats.
+ */
+export function readFileRange(
+  absolute: string,
+  relative: string,
+  offsetInput: number | undefined,
+  limitInput: number | undefined,
+  limits: DetourLimits,
+  deps: Partial<ReadFileDeps> = {},
+  signal?: AbortSignal,
+): ReadRangeResult {
+  const statSync = deps.statSync ?? fs.statSync;
+  const readFileSync = deps.readFileSync ?? fs.readFileSync;
+  if (signal?.aborted) return { ok: false, error: "操作已停止" };
+  const before = statSync(absolute);
+  const offset = Math.max(1, Math.floor(offsetInput ?? 1));
+  const maxLines = Math.max(1, Math.min(Math.floor(limitInput ?? limits.maxReadLines), limits.maxReadLines));
+  let buffer: Buffer;
+  try {
+    buffer = readFileSync(absolute);
+  } catch {
+    return { ok: false, error: `无法读取文件：${relative}` };
+  }
+  const after = statSync(absolute);
+  if (fileIdentityChanged(before, after)) {
+    return { ok: false, error: `文件在读取期间发生变化，结果已丢弃，请重读：${relative}` };
+  }
+  if (signal?.aborted) return { ok: false, error: "操作已停止" };
+  if (isBinary(buffer)) return { ok: false, error: `看起来是二进制文件：${relative}` };
+  const allLines = buffer.toString("utf8").split("\n");
+  if (buffer.length > 0 && buffer[buffer.length - 1] === 0x0a) allLines.pop();
+  const slice = allLines.slice(offset - 1, offset - 1 + maxLines);
+  const beyondEnd = offset - 1 >= allLines.length;
+  const numbered = slice.map((line, index) => `${offset + index}: ${line}`);
+  let text = numbered.join("\n");
+  let truncated = offset - 1 + slice.length < allLines.length;
+  const bytes = Buffer.byteLength(text, "utf8");
+  if (bytes > limits.maxReadBytes) {
+    let budget = limits.maxReadBytes;
+    const cut: string[] = [];
+    for (const line of numbered) {
+      const size = Buffer.byteLength(line, "utf8") + 1;
+      if (size > budget) break;
+      cut.push(line);
+      budget -= size;
+    }
+    text = cut.join("\n");
+    truncated = true;
+  }
+  const header = `${relative}（第 ${offset} 行起，共 ${allLines.length} 行${beyondEnd ? "，已超出文件末尾" : ""}${truncated ? "，结果已截断" : ""}）`;
+  const body = text.length ? `\n${text}` : "";
+  return {
+    ok: true,
+    text: `${header}${body}`,
+    startLine: offset,
+    lines: slice.length,
+    totalLines: allLines.length,
+    truncated,
+    beyondEnd,
+  };
+}
+
 /** Search text in admitted files with bounded scanning time. */
 function searchText(
   scope: ProjectScope,
   start: string,
   pattern: RegExp,
   limits: DetourLimits,
-  options: { deadline: number; glob?: RegExp; maxMatches?: number },
-): { matches: string[]; truncated: boolean; timedOut: boolean } {
+  options: { deadline: number; glob?: RegExp; signal?: AbortSignal },
+): { matches: string[]; truncated: boolean; timedOut: boolean; aborted: boolean } {
   const matches: string[] = [];
-  const deadline = options.deadline;
   let truncated = false;
 
   const result = walkScope(scope, start, {
-    deadline,
+    deadline: options.deadline,
+    signal: options.signal,
     onEntry: (entry) => {
-      if (entry.kind !== "file") return;
       if (options.glob && !options.glob.test(entry.relative)) return;
       if (!isRegularFile(entry.absolute)) return;
       let buffer: Buffer;
@@ -90,7 +183,7 @@ function searchText(
         const line = lines[i] as string;
         if (!pattern.test(line)) continue;
         matches.push(`${entry.relative}:${i + 1}: ${line.slice(0, 200).trimEnd()}`);
-        if (matches.length >= (options.maxMatches ?? limits.maxMatches)) {
+        if (matches.length >= limits.maxMatches) {
           truncated = true;
           return false;
         }
@@ -99,7 +192,7 @@ function searchText(
     },
   });
 
-  return { matches, truncated, timedOut: result.timedOut };
+  return { matches, truncated, timedOut: result.timedOut, aborted: result.aborted };
 }
 
 function compilePattern(pattern: string, options: { ignoreCase?: boolean; literal?: boolean } = {}): RegExp {
@@ -110,6 +203,21 @@ function compilePattern(pattern: string, options: { ignoreCase?: boolean; litera
 function compileGlob(glob: string): RegExp {
   const escaped = glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
   return new RegExp(`(^|/)${escaped}$`);
+}
+
+function resolveDirectory(
+  scope: ProjectScope,
+  target: string,
+): { ok: true; absolute: string; relative: string } | { ok: false; reason: string } {
+  if (target === "." || target === "") {
+    return { ok: true, absolute: scope.root, relative: "." };
+  }
+  const admission = admitPath(scope, target);
+  if (!admission.ok) return admission;
+  if (!isDirectory(admission.absolute)) {
+    return { ok: false, reason: `不是目录：${target}` };
+  }
+  return admission;
 }
 
 export function createReadOnlyTools(runtime: ToolRuntime): AgentTool<any>[] {
@@ -127,19 +235,13 @@ export function createReadOnlyTools(runtime: ToolRuntime): AgentTool<any>[] {
         const scope = requireScope(runtime);
         runtime.toolCalls++;
         const target = params.path ?? ".";
-        const base = target === "." ? scope.root : admitPath(scope, target);
-        if (base !== null && typeof base === "object" && "ok" in base && !base.ok) {
-          return errorResult(base.reason);
-        }
-        const directory = target === "." ? scope.root : (base as { absolute: string }).absolute;
-        if (!isDirectory(directory)) {
-          return errorResult(`不是目录：${target}`);
-        }
+        const directory = resolveDirectory(scope, target);
+        if (!directory.ok) return errorResult(directory.reason);
         const entries: WalkEntry[] = [];
         try {
-          const names = fs.readdirSync(directory, { withFileTypes: true });
+          const names = fs.readdirSync(directory.absolute, { withFileTypes: true });
           for (const entry of names) {
-            const absolute = path.join(directory, entry.name);
+            const absolute = path.join(directory.absolute, entry.name);
             const rel = path.relative(scope.root, absolute).split(path.sep).join("/");
             if (isDeniedRelative(rel)) continue;
             if (entry.isSymbolicLink()) {
@@ -176,21 +278,20 @@ export function createReadOnlyTools(runtime: ToolRuntime): AgentTool<any>[] {
       pattern: Type.String({ description: "Filename glob, for example '*ranking*' or '*.ts'." }),
       path: Type.Optional(Type.String({ description: "Directory to search, defaults to the project root." })),
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, signal) {
       try {
         const scope = requireScope(runtime);
         runtime.toolCalls++;
-        const start = params.path ? admitPath(scope, params.path) : ({ ok: true, absolute: scope.root, relative: "." } as const);
+        const start = resolveDirectory(scope, params.path ?? ".");
         if (!start.ok) return errorResult(start.reason);
-        if (!isDirectory(start.absolute)) return errorResult(`不是目录：${params.path ?? "."}`);
 
         const pattern = compileGlob(params.pattern);
         const matches: string[] = [];
         const deadline = Date.now() + limits().maxScanMs;
         const result = walkScope(scope, start.absolute, {
           deadline,
+          signal,
           onEntry: (entry) => {
-            if (entry.kind !== "file") return;
             if (!pattern.test(entry.relative)) return;
             matches.push(entry.relative);
             if (matches.length >= limits().maxMatches) return false;
@@ -199,9 +300,9 @@ export function createReadOnlyTools(runtime: ToolRuntime): AgentTool<any>[] {
         });
         matches.sort();
         const truncated = matches.length >= limits().maxMatches;
-        const header = `匹配 ${matches.length} 个文件${truncated ? "（结果可能不完整）" : ""}${result.timedOut ? "（扫描超时，结果不完整）" : ""}`;
+        const header = `匹配 ${matches.length} 个文件${truncated ? "（结果可能不完整）" : ""}${result.timedOut ? "（扫描超时，结果不完整）" : ""}${result.aborted ? "（已停止，结果不完整）" : ""}`;
         const text = `${header}${matches.length ? `\n${matches.join("\n")}` : ""}\n${noteLimits(runtime)}`;
-        return textResult(text, { matches, truncated, timedOut: result.timedOut });
+        return textResult(text, { matches, truncated, timedOut: result.timedOut, aborted: result.aborted });
       } catch (error) {
         return errorResult(error instanceof Error ? error.message : String(error));
       }
@@ -219,7 +320,7 @@ export function createReadOnlyTools(runtime: ToolRuntime): AgentTool<any>[] {
       ignoreCase: Type.Optional(Type.Boolean({ description: "Case-insensitive search." })),
       literal: Type.Optional(Type.Boolean({ description: "Treat the pattern as literal text." })),
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, signal) {
       try {
         const scope = requireScope(runtime);
         runtime.toolCalls++;
@@ -229,16 +330,16 @@ export function createReadOnlyTools(runtime: ToolRuntime): AgentTool<any>[] {
         } catch {
           return errorResult(`无效的搜索模式：${params.pattern}`);
         }
-        const start = params.path ? admitPath(scope, params.path) : ({ ok: true, absolute: scope.root, relative: "." } as const);
+        const start = resolveDirectory(scope, params.path ?? ".");
         if (!start.ok) return errorResult(start.reason);
-        if (!isDirectory(start.absolute)) return errorResult(`不是目录：${params.path ?? "."}`);
 
         const deadline = Date.now() + limits().maxScanMs;
         const result = searchText(scope, start.absolute, regex, limits(), {
           deadline,
           glob: params.glob ? compileGlob(params.glob) : undefined,
+          signal,
         });
-        const header = `匹配 ${result.matches.length} 处${result.truncated ? "（结果可能不完整）" : ""}${result.timedOut ? "（扫描超时，结果不完整）" : ""}`;
+        const header = `匹配 ${result.matches.length} 处${result.truncated ? "（结果可能不完整）" : ""}${result.timedOut ? "（扫描超时，结果不完整）" : ""}${result.aborted ? "（已停止，结果不完整）" : ""}`;
         const text = `${header}${result.matches.length ? `\n${result.matches.join("\n")}` : ""}\n${noteLimits(runtime)}`;
         return textResult(text, result);
       } catch (error) {
@@ -256,61 +357,31 @@ export function createReadOnlyTools(runtime: ToolRuntime): AgentTool<any>[] {
       offset: Type.Optional(Type.Number({ description: "First line to read, 1-based." })),
       limit: Type.Optional(Type.Number({ description: "Number of lines to read." })),
     }),
-    async execute(_toolCallId, params) {
+    async execute(_toolCallId, params, signal) {
       try {
         const scope = requireScope(runtime);
         runtime.toolCalls++;
+        if (signal?.aborted) return errorResult("操作已停止");
         const admission = admitPath(scope, params.path);
         if (!admission.ok) return errorResult(admission.reason);
         if (!isRegularFile(admission.absolute)) return errorResult(`不是普通文件：${admission.relative}`);
-
-        const before = fs.statSync(admission.absolute);
-        const offset = Math.max(1, Math.floor(params.offset ?? 1));
-        const maxLines = Math.max(1, Math.min(Math.floor(params.limit ?? limits().maxReadLines), limits().maxReadLines));
-
-        let buffer: Buffer;
-        try {
-          buffer = fs.readFileSync(admission.absolute);
-        } catch {
-          return errorResult(`无法读取文件：${admission.relative}`);
-        }
-        const after = fs.statSync(admission.absolute);
-        const changed =
-          before.size !== after.size ||
-          before.mtimeMs !== after.mtimeMs ||
-          before.ino !== after.ino ||
-          before.birthtimeMs !== after.birthtimeMs;
-        if (changed) {
-          return errorResult(`文件在读取期间发生变化，结果已丢弃，请重读：${admission.relative}`);
-        }
-        if (isBinary(buffer)) return errorResult(`看起来是二进制文件：${admission.relative}`);
-
-        const allLines = buffer.toString("utf8").split("\n");
-        const slice = allLines.slice(offset - 1, offset - 1 + maxLines);
-        const numbered = slice.map((line, index) => `${offset + index}: ${line}`);
-        let text = numbered.join("\n");
-        let truncated = offset - 1 + slice.length < allLines.length;
-        const bytes = Buffer.byteLength(text, "utf8");
-        if (bytes > limits().maxReadBytes) {
-          let budget = limits().maxReadBytes;
-          const cut: string[] = [];
-          for (const line of numbered) {
-            const size = Buffer.byteLength(line, "utf8") + 1;
-            if (size > budget) break;
-            cut.push(line);
-            budget -= size;
-          }
-          text = cut.join("\n");
-          truncated = true;
-        }
-        const header = `${admission.relative}（第 ${offset} 行起，共 ${allLines.length} 行${truncated ? "，结果已截断" : ""}）`;
-        const body = text.length ? `\n${text}` : "";
-        return textResult(`${header}${body}\n${noteLimits(runtime)}`, {
+        const result = readFileRange(
+          admission.absolute,
+          admission.relative,
+          params.offset,
+          params.limit,
+          limits(),
+          {},
+          signal,
+        );
+        if (!result.ok) return errorResult(result.error ?? "读取失败");
+        return textResult(`${result.text}\n${noteLimits(runtime)}`, {
           path: admission.relative,
-          startLine: offset,
-          lines: slice.length,
-          totalLines: allLines.length,
-          truncated,
+          startLine: result.startLine,
+          lines: result.lines,
+          totalLines: result.totalLines,
+          truncated: result.truncated,
+          beyondEnd: result.beyondEnd,
         });
       } catch (error) {
         return errorResult(error instanceof Error ? error.message : String(error));
@@ -320,5 +391,3 @@ export function createReadOnlyTools(runtime: ToolRuntime): AgentTool<any>[] {
 
   return [lsTool, findTool, grepTool, readTool] as AgentTool<any>[];
 }
-
-export const READ_ONLY_TOOL_NAMES: readonly ToolName[] = ["ls", "find", "grep", "read"];

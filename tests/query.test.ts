@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { createReadOnlyTools, createToolRuntime, type ToolRuntime } from "../src/tools/query.ts";
+import { createReadOnlyTools, createToolRuntime, fileIdentityChanged, readFileRange, type ToolRuntime } from "../src/tools/query.ts";
 import { resolveProjectScope } from "../src/tools/scope.ts";
 import { DEFAULT_LIMITS, type DetourLimits } from "../src/types.ts";
 import { initGitRepo, tempProject, writeFile } from "./helpers.ts";
@@ -107,6 +107,66 @@ describe("read-only tools", () => {
     const text = await textOf(tool(localTools, "grep").execute("c1", { pattern: "match-token" }, undefined, undefined));
     expect(text).toContain("匹配 3 处");
     expect(text).toContain("不完整");
+  });
+
+  it("accepts an explicit project-root path for ls, find and grep", async () => {
+    const { tools } = makeProject();
+    const ls = await textOf(tool(tools, "ls").execute("c1", { path: "." }, undefined, undefined));
+    expect(ls).toContain("src");
+    expect(ls).toContain("目录 .");
+    const find = await textOf(tool(tools, "find").execute("c1", { pattern: "*ranking*", path: "." }, undefined, undefined));
+    expect(find).toContain("src/ranking.ts");
+    const grep = await textOf(tool(tools, "grep").execute("c1", { pattern: "BM25", path: ".", ignoreCase: true }, undefined, undefined));
+    expect(grep).toContain("src/search.ts:2");
+  });
+
+  it("stops a read-only tool when the signal is already aborted", async () => {
+    const { tools } = makeProject();
+    const controller = new AbortController();
+    controller.abort();
+    const text = await textOf(tool(tools, "grep").execute("c1", { pattern: "BM25" }, controller.signal, undefined));
+    expect(text).toContain("已停止");
+  });
+
+  it("detects changed file identity between reads", () => {
+    const base = { dev: 1, ino: 2, size: 3, mtimeMs: 4, birthtimeMs: 5 };
+    expect(fileIdentityChanged(base, { ...base })).toBe(false);
+    expect(fileIdentityChanged(base, { ...base, size: 4 })).toBe(true);
+    expect(fileIdentityChanged(base, { ...base, mtimeMs: 6 })).toBe(true);
+    expect(fileIdentityChanged(base, { ...base, ino: 9 })).toBe(true);
+    expect(fileIdentityChanged(base, { ...base, dev: 2 })).toBe(true);
+  });
+
+  it("drops a read result when the file identity changes while reading", () => {
+    const { dir } = makeProject();
+    const target = writeFile(dir, "changing.txt", "一\n二\n三\n");
+    let statsCalls = 0;
+    const result = readFileRange(target, "changing.txt", 1, 200, DEFAULT_LIMITS, {
+      statSync: ((file: fs.PathLike) => {
+        statsCalls++;
+        if (statsCalls === 2) writeFile(dir, "changing.txt", "一\n二\n三\n四\n");
+        return fs.statSync(file);
+      }) as typeof fs.statSync,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("发生变化");
+  });
+
+  it("reads the last line without a phantom trailing line and reports offsets past EOF", () => {
+    const { dir, runtime } = makeProject();
+    const target = writeFile(dir, "trailing.txt", "第一行\n第二行\n");
+    const normal = readFileRange(target, "trailing.txt", 1, 200, DEFAULT_LIMITS);
+    expect(normal.ok).toBe(true);
+    expect(normal.totalLines).toBe(2);
+    expect(normal.text).toContain("1: 第一行");
+    expect(normal.text).toContain("2: 第二行");
+    expect(normal.text).not.toContain("3: ");
+
+    const past = readFileRange(target, "trailing.txt", 10, 20, DEFAULT_LIMITS);
+    expect(past.ok).toBe(true);
+    expect(past.beyondEnd).toBe(true);
+    expect(past.text).toContain("已超出文件末尾");
+    void runtime;
   });
 
   it("turns off file tools when the project root cannot be confirmed", async () => {
