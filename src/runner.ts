@@ -3,8 +3,9 @@
  * detour, bound to the host model registry through streamSimple.
  */
 
-import { Agent, type AgentTool } from "@earendil-works/pi-agent-core";
+import { Agent, type AgentMessage, type AgentTool, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, type AssistantMessage, type AssistantMessageEventStream, type Model, type Api } from "@earendil-works/pi-ai";
+import { textOfContent } from "./context.ts";
 import { DEFAULT_LIMITS, type DetourLimits } from "./types.ts";
 
 export type RunnerStatus = "idle" | "streaming" | "tool" | "stopped";
@@ -24,14 +25,13 @@ export interface RunnerSnapshot {
 
 export interface RunnerOptions {
   model: Model<Api>;
-  thinkingLevel?: string;
+  thinkingLevel?: ThinkingLevel;
   systemPrompt: string;
   tools: AgentTool<any>[];
   streamFn: (model: Model<Api>, context: unknown, options?: unknown) => unknown;
   limits?: DetourLimits;
-  onUpdate?: (snapshot: RunnerSnapshot) => void;
   /** Rebuild a request from a completed conversation (used by retry). */
-  initialMessages?: unknown[];
+  initialMessages?: AgentMessage[];
 }
 
 interface RunnerTurn {
@@ -42,26 +42,11 @@ interface RunnerTurn {
   toolLog: string[];
 }
 
-function textOfMessage(message: unknown): string {
-  if (!message || typeof message !== "object") return "";
-  const content = (message as { content?: unknown }).content;
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  const parts: string[] = [];
-  for (const block of content) {
-    if (block && typeof block === "object" && (block as { type?: string }).type === "text") {
-      const text = (block as { text?: unknown }).text;
-      if (typeof text === "string") parts.push(text);
-    }
-  }
-  return parts.join("");
-}
-
 function budgetErrorStream(model: Model<Api>, message: string): AssistantMessageEventStream {
   const stream = createAssistantMessageEventStream();
   const failed: AssistantMessage = {
     role: "assistant",
-    content: [{ type: "text", text: message }],
+    content: [],
     api: model.api,
     provider: model.provider,
     model: model.id,
@@ -75,9 +60,19 @@ function budgetErrorStream(model: Model<Api>, message: string): AssistantMessage
   return stream;
 }
 
+/** Short tool call label for the panel, e.g. `grep BM25` or `read src/ranking.ts`. */
+function describeToolCall(name: string, args: unknown): string {
+  if (!args || typeof args !== "object") return name;
+  const record = args as { path?: unknown; pattern?: unknown };
+  const detail = typeof record.path === "string" ? record.path : typeof record.pattern === "string" ? record.pattern : "";
+  if (!detail) return name;
+  const short = detail.length > 40 ? `${detail.slice(0, 39)}…` : detail;
+  return `${name} ${short}`;
+}
+
 export class DetourRunner {
   private agent: Agent;
-  private options: RunnerOptions;
+  private streamFn: RunnerOptions["streamFn"];
   private limits: DetourLimits;
   private snapshot: RunnerSnapshot;
   private unsubscribers: Array<() => void> = [];
@@ -85,9 +80,12 @@ export class DetourRunner {
   private turnToolCalls = 0;
   private turnModelRequests = 0;
   private budgetMessage: string | undefined;
+  private updateListener: ((snapshot: RunnerSnapshot) => void) | undefined;
+  /** Pending tool log index by tool call id. */
+  private pendingToolLog = new Map<string, number>();
 
   constructor(options: RunnerOptions) {
-    this.options = options;
+    this.streamFn = options.streamFn;
     this.limits = options.limits ?? DEFAULT_LIMITS;
     this.snapshot = {
       status: "idle",
@@ -103,9 +101,9 @@ export class DetourRunner {
         // the agent loop; the host type only requires the string and tool list.
         systemPrompt: options.systemPrompt,
         model: options.model,
-        thinkingLevel: (options.thinkingLevel ?? "off") as never,
+        thinkingLevel: options.thinkingLevel ?? "off",
         tools: options.tools,
-        messages: (options.initialMessages ?? []) as never,
+        messages: options.initialMessages ?? [],
       },
       beforeToolCall: async ({ toolCall }) => {
         if (this.turnToolCalls >= this.limits.maxToolCalls) {
@@ -114,7 +112,8 @@ export class DetourRunner {
         }
         this.turnToolCalls++;
         this.snapshot.toolCalls = this.turnToolCalls;
-        this.snapshot.toolLog = [...this.snapshot.toolLog, `${toolCall.name} …`];
+        this.pendingToolLog.set(toolCall.id, this.snapshot.toolLog.length);
+        this.snapshot.toolLog = [...this.snapshot.toolLog, `${describeToolCall(toolCall.name, toolCall.arguments)} …`];
         this.emit();
         return undefined;
       },
@@ -127,7 +126,7 @@ export class DetourRunner {
         this.snapshot.modelRequests = this.turnModelRequests;
         // SAFETY: the host returns an AssistantMessageEventStream; the runner
         // only forwards it to the agent loop, which owns the concrete type.
-        return options.streamFn(model, context, streamOptions) as never;
+        return this.streamFn(model, context, streamOptions) as never;
       },
     });
 
@@ -143,6 +142,14 @@ export class DetourRunner {
             this.snapshot.status = "streaming";
             this.emit();
             break;
+          case "message_start": {
+            // A new assistant message (e.g. after a tool batch) starts a fresh stream.
+            if ((event.message as { role?: string }).role === "assistant") {
+              this.snapshot.streamingText = "";
+              this.emit();
+            }
+            break;
+          }
           case "message_update": {
             const assistantEvent = event.assistantMessageEvent as { type?: string; delta?: string } | undefined;
             if (assistantEvent?.type === "text_delta" && typeof assistantEvent.delta === "string") {
@@ -157,12 +164,18 @@ export class DetourRunner {
             break;
           }
           case "tool_execution_end": {
-            const name = String((event as { toolName?: string }).toolName ?? "tool");
-            const isError = Boolean((event as { isError?: boolean }).isError);
+            const toolEvent = event as { toolName?: string; toolCallId?: string; isError?: boolean };
+            const name = String(toolEvent.toolName ?? "tool");
+            const isError = Boolean(toolEvent.isError);
             const log = [...this.snapshot.toolLog];
-            const pendingIndex = log.lastIndexOf(`${name} …`);
-            if (pendingIndex >= 0) log[pendingIndex] = `${name} ${isError ? "×" : "✓"}`;
-            else log.push(`${name} ${isError ? "×" : "✓"}`);
+            const index = toolEvent.toolCallId === undefined ? undefined : this.pendingToolLog.get(toolEvent.toolCallId);
+            const mark = isError ? "×" : "✓";
+            if (index !== undefined && index < log.length) {
+              log[index] = `${(log[index] ?? name).replace(/ …$/, "")} ${mark}`;
+              this.pendingToolLog.delete(toolEvent.toolCallId as string);
+            } else {
+              log.push(`${name} ${mark}`);
+            }
             this.snapshot.toolLog = log;
             this.snapshot.status = "streaming";
             this.emit();
@@ -180,7 +193,12 @@ export class DetourRunner {
   }
 
   private emit(): void {
-    this.options.onUpdate?.({ ...this.snapshot, toolLog: [...this.snapshot.toolLog] });
+    this.updateListener?.({ ...this.snapshot, toolLog: [...this.snapshot.toolLog] });
+  }
+
+  /** Subscribe to runner state changes; replaces any previous listener. */
+  setOnUpdate(listener: ((snapshot: RunnerSnapshot) => void) | undefined): void {
+    this.updateListener = listener;
   }
 
   /** Reset the per-question budgets and streaming buffer. */
@@ -188,6 +206,7 @@ export class DetourRunner {
     this.turnToolCalls = 0;
     this.turnModelRequests = 0;
     this.budgetMessage = undefined;
+    this.pendingToolLog.clear();
     this.snapshot = {
       status: "streaming",
       streamingText: "",
@@ -208,37 +227,24 @@ export class DetourRunner {
     } catch (caught) {
       error = caught instanceof Error ? caught.message : String(caught);
     }
-    const messages = this.agent.state.messages as unknown[];
-    const last = [...messages].reverse().find((message) => {
-      // SAFETY: messages from the loop are plain records; read role defensively.
-      const role = (message as { role?: unknown } | null)?.role;
-      return role === "assistant" || role === "user";
-    });
-    let assistant: AssistantMessage | undefined = undefined;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const message = messages[i] as { role?: string; stopReason?: string; content?: unknown } | null;
-      if (message?.role === "assistant" && message.stopReason) {
-        // SAFETY: an assistant message with a stopReason is a finalized reply
-        // produced by the agent loop; textOfMessage reads its text blocks.
-        assistant = message as unknown as AssistantMessage;
-        break;
-      }
-    }
+    const messages = this.agent.state.messages;
+    let assistant: AssistantMessage | undefined;
     let answer = "";
     for (let i = messages.length - 1; i >= 0; i--) {
-      const message = messages[i] as { role?: string; content?: unknown } | null;
-      if (message?.role === "assistant") {
-        const text = textOfMessage(message);
-        if (text) {
-          answer = text;
-          break;
-        }
-      }
+      const message = messages[i];
+      if (message?.role !== "assistant") continue;
+      assistant ??= message;
+      if (!answer) answer = textOfContent(message.content);
+      if (assistant && answer) break;
     }
-    if (!answer) answer = textOfMessage(assistant ?? (last as unknown)) || this.snapshot.streamingText;
+    if (!answer) answer = this.snapshot.streamingText;
     const aborted = assistant?.stopReason === "aborted";
     const limited = this.budgetMessage !== undefined;
-    const status: RunnerTurn["status"] = aborted ? "aborted" : error || limited || assistant?.stopReason === "error" ? "error" : "complete";
+    const status: RunnerTurn["status"] = aborted
+      ? "aborted"
+      : error || limited || assistant?.stopReason === "error"
+        ? "error"
+        : "complete";
     const turn: RunnerTurn = {
       question,
       answer,

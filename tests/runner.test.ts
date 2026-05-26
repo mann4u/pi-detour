@@ -24,8 +24,8 @@ describe("DetourRunner", () => {
       systemPrompt: "side",
       tools: [],
       streamFn: () => textStream("参数 b 在 src/ranking.ts 第 42 行。"),
-      onUpdate: (snapshot) => updates.push(snapshot),
     });
+    runner.setOnUpdate((snapshot) => updates.push(snapshot));
     const turn = await runner.ask("这个项目在哪里设置归一化参数？");
     expect(turn.status).toBe("complete");
     expect(turn.answer).toContain("第 42 行");
