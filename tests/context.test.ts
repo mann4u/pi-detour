@@ -6,6 +6,7 @@ import {
   extractBackground,
   renderBackground,
   estimateTokens,
+  trimBackgroundToInstruction,
 } from "../src/context.ts";
 
 function user(text: string, timestamp: number, withThinking = false): AgentMessage {
@@ -59,6 +60,20 @@ describe("extractBackground", () => {
     expect(background.currentInstruction).toBe("问题一");
     expect(background.lastRound?.question).toBe("问题一");
     expect(background.notes.some((note) => note.includes("同一消息"))).toBe(true);
+    const rendered = renderBackground(background);
+    expect(rendered).toContain("上轮提问（也是当前指令）：问题一");
+    expect(rendered).not.toContain("当前指令：问题一");
+    expect(rendered.split("问题一")).toHaveLength(2);
+  });
+
+  it("trims a background that does not fit to only the current instruction", () => {
+    const background = extractBackground([user("问题一", 1), assistant("回答一", 2)]);
+    const trimmed = trimBackgroundToInstruction(background);
+    expect(trimmed.currentInstruction).toBe("问题一");
+    expect(trimmed.lastRound).toBeUndefined();
+    expect(trimmed.missingLastRound).toBe(true);
+    expect(renderBackground(trimmed)).not.toContain("回答一");
+    expect(renderBackground(trimmed)).toContain("当前指令：问题一");
   });
 
   it("does not count tool-call turns, aborted turns or errors as answers", () => {
