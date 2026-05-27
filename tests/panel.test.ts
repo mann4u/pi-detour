@@ -1,29 +1,30 @@
 import { describe, expect, it } from "vitest";
 import { DetourController, type RunnerLike } from "../src/controller.ts";
 import { DetourPanel } from "../src/panel.ts";
-import type { KeybindingsManager, TUI } from "@earendil-works/pi-tui";
+import type { TUI } from "@earendil-works/pi-tui";
 
 class FakeRunner implements RunnerLike {
   calls: string[] = [];
   abortCount = 0;
-  private resolveAsk: ((value: { question: string; answer: string; status: "complete"; toolLog: string[] }) => void) | undefined;
+  private resolveAsk: ((value: { question: string; answer: string; status: "complete" | "aborted" | "error"; toolLog: string[]; error?: string }) => void) | undefined;
   private currentQuestion = "";
   ask(question: string) {
     this.calls.push(question);
     this.currentQuestion = question;
-    return new Promise<{ question: string; answer: string; status: "complete"; toolLog: string[] }>((resolve) => {
+    return new Promise<{ question: string; answer: string; status: "complete" | "aborted" | "error"; toolLog: string[]; error?: string }>((resolve) => {
       this.resolveAsk = resolve;
     });
   }
   abort() {
     this.abortCount++;
   }
+  setOnUpdate(): void {}
   dispose() {}
   getSnapshot() {
     return { status: "idle" as const, streamingText: "", toolLog: [], toolCalls: 0, modelRequests: 0 };
   }
-  finish(answer = "补一组同词频、不同文档长度的排序测试。"): void {
-    this.resolveAsk?.({ question: this.currentQuestion, answer, status: "complete", toolLog: [] });
+  finish(answer = "补一组同词频、不同文档长度的排序测试。", status: "complete" | "aborted" | "error" = "complete", error?: string): void {
+    this.resolveAsk?.({ question: this.currentQuestion, answer, status, toolLog: [], error });
     this.resolveAsk = undefined;
   }
 }
@@ -43,7 +44,6 @@ function setup() {
     controller,
     tui,
     theme,
-    keybindings: {} as KeybindingsManager,
     done: (result) => results.push(result),
     mainBusy: () => true,
     mainNeedsInput: () => false,
@@ -102,6 +102,59 @@ describe("DetourPanel", () => {
     expect(results.at(-1)).toEqual({ action: "insert", text: "补一组同词频、不同文档长度的排序测试。" });
   });
 
+  it("selects among completed replies and brings back the chosen one", async () => {
+    const { panel, controller, fake, results } = setup();
+    let pending = controller.ask("问题一");
+    await Promise.resolve();
+    fake.finish("回答一");
+    await pending;
+    pending = controller.ask("问题二");
+    await Promise.resolve();
+    fake.finish("回答二");
+    await pending;
+
+    panel.handleInput("\u0012");
+    expect(results.at(-1)).toEqual({ action: "insert", text: "回答二" });
+    panel.handleInput("\u001b[A");
+    panel.handleInput("\u0012");
+    expect(results.at(-1)).toEqual({ action: "insert", text: "回答一" });
+  });
+
+  it("keeps the typed follow-up draft across panel reopen", () => {
+    const { panel, controller } = setup();
+    for (const ch of "还没发出去的问题") panel.handleInput(ch);
+    expect(controller.getState().draft).toBe("还没发出去的问题");
+    const reopened = new DetourPanel({
+      controller,
+      tui: { requestRender() {} } as unknown as TUI,
+      theme: { fg: (_c: string, t: string) => t },
+      done: () => {},
+      mainBusy: () => true,
+      mainNeedsInput: () => false,
+      projectLabel: "search-demo",
+    });
+    expect(reopened.render(80).join("\n")).toContain("还没发出去的问题");
+  });
+
+  it("retries the failed turn with Ctrl+Y", async () => {
+    const { panel, controller, fake } = setup();
+    const pending = controller.ask("会失败的问题");
+    await Promise.resolve();
+    fake.finish("半段", "error", "rate limited");
+    await pending;
+    expect(controller.getState().error).toBe("rate limited");
+    panel.handleInput("\u0019");
+    await Promise.resolve();
+    expect(fake.calls).toEqual(["会失败的问题", "会失败的问题"]);
+    fake.finish("回答");
+    await Promise.resolve();
+  });
+
+  it("shows the sensitive-snippet notice", () => {
+    const { panel } = setup();
+    expect(panel.render(80).join("\n")).toContain("只读片段会随问题发给模型服务");
+  });
+
   it("shows the main-line waiting hint", () => {
     const fake = new FakeRunner();
     const controller = new DetourController({
@@ -113,8 +166,7 @@ describe("DetourPanel", () => {
       controller,
       tui: { requestRender() {} } as unknown as TUI,
       theme: { fg: (_c: string, t: string) => t },
-      keybindings: {} as KeybindingsManager,
-      done: () => {},
+        done: () => {},
       mainBusy: () => false,
       mainNeedsInput: () => true,
       projectLabel: "p",

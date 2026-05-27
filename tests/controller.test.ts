@@ -11,6 +11,11 @@ class FakeRunner implements RunnerLike {
   disposeCount = 0;
   private resolveAsk: ((value: FakeOutcome) => void) | undefined;
   private currentQuestion = "";
+  private listener: ((snapshot: ReturnType<FakeRunner["getSnapshot"]>) => void) | undefined;
+
+  setOnUpdate(listener: ((snapshot: ReturnType<FakeRunner["getSnapshot"]>) => void) | undefined): void {
+    this.listener = listener;
+  }
 
   ask(question: string): Promise<FakeOutcome> {
     this.calls.push(question);

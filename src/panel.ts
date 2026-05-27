@@ -4,13 +4,12 @@
  */
 
 import {
-  decodePrintableKey,
+  Input,
   matchesKey,
   truncateToWidth,
   wrapTextWithAnsi,
   type Component,
   type Focusable,
-  type KeybindingsManager,
   type TUI,
 } from "@earendil-works/pi-tui";
 import type { ControllerState, DetourController } from "./controller.ts";
@@ -21,98 +20,44 @@ export interface PanelOptions {
   controller: DetourController;
   tui: TUI;
   theme: { fg(color: string, text: string): string };
-  keybindings: KeybindingsManager;
   done: (result: { action: PanelAction; text?: string } | undefined) => void;
   mainBusy: () => boolean;
   mainNeedsInput?: () => boolean;
   projectLabel: string;
 }
 
-class LineBuffer {
-  private text = "";
-  private cursor = 0;
-  constructor(private maxLength = 400) {}
-  get value(): string {
-    return this.text;
-  }
-  set value(next: string) {
-    this.text = next.slice(0, this.maxLength);
-    this.cursor = this.text.length;
-  }
-  setText(next: string): void {
-    this.value = next;
-  }
-  getText(): string {
-    return this.text;
-  }
-  clear(): void {
-    this.text = "";
-    this.cursor = 0;
-  }
-  handleInput(data: string): boolean {
-    if (matchesKey(data, "backspace")) {
-      if (this.cursor > 0) {
-        this.text = this.text.slice(0, this.cursor - 1) + this.text.slice(this.cursor);
-        this.cursor--;
-      }
-      return true;
-    }
-    if (matchesKey(data, "delete")) {
-      this.text = this.text.slice(0, this.cursor) + this.text.slice(this.cursor + 1);
-      return true;
-    }
-    if (matchesKey(data, "left")) {
-      this.cursor = Math.max(0, this.cursor - 1);
-      return true;
-    }
-    if (matchesKey(data, "right")) {
-      this.cursor = Math.min(this.text.length, this.cursor + 1);
-      return true;
-    }
-    if (matchesKey(data, "home") || matchesKey(data, "ctrl+a")) {
-      this.cursor = 0;
-      return true;
-    }
-    if (matchesKey(data, "end") || matchesKey(data, "ctrl+e")) {
-      this.cursor = this.text.length;
-      return true;
-    }
-    return false;
-  }
-  insert(data: string): boolean {
-    const printable = decodePrintableKey(data) ?? (data.length === 1 && data.charCodeAt(0) >= 32 ? data : undefined);
-    if (printable === undefined) return false;
-    if (this.text.length >= this.maxLength) return true;
-    this.text = this.text.slice(0, this.cursor) + printable + this.text.slice(this.cursor);
-    this.cursor += printable.length;
-    return true;
-  }
-  render(): string {
-    return `${this.text.slice(0, this.cursor)}▏${this.text.slice(this.cursor)}`;
-  }
-}
-
 export class DetourPanel implements Component, Focusable {
-  focused = false;
-  private input = new LineBuffer();
-  private cachedLines: string[] | undefined;
-  private cachedWidth: number | undefined;
+  private focusedState = false;
+  private selectedTurnId: number | undefined;
+  private input = new Input({ prompt: "", placeholder: "输入问题，Enter 发送" });
   private unsubscribe: () => void;
   private disposed = false;
   private status = "";
 
   constructor(private options: PanelOptions) {
     this.unsubscribe = options.controller.onChange(() => this.refresh());
+    this.input.onSubmit = (value) => this.submit(value);
+    // Restore the follow-up draft kept by the controller across close/reopen.
+    const draft = options.controller.getState().draft;
+    if (draft) this.input.setValue(draft);
+  }
+
+  /** Focusable: propagate focus so IME candidate windows follow the input. */
+  get focused(): boolean {
+    return this.focusedState;
+  }
+
+  set focused(value: boolean) {
+    this.focusedState = value;
+    this.input.focused = value;
   }
 
   private refresh(): void {
-    this.cachedLines = undefined;
-    this.cachedWidth = undefined;
     if (!this.disposed) this.options.tui.requestRender();
   }
 
   invalidate(): void {
-    this.cachedLines = undefined;
+    this.input.invalidate();
   }
 
   dispose(): void {
@@ -120,18 +65,38 @@ export class DetourPanel implements Component, Focusable {
     this.unsubscribe();
   }
 
-  private submit(): void {
-    const text = this.input.value.trim();
+  private submit(value: string): void {
+    const text = value.trim();
     if (!text) return;
-    this.input.clear();
+    this.input.setValue("");
+    this.options.controller.setDraft("");
+    this.status = "";
     void this.options.controller.ask(text);
     this.refresh();
   }
 
+  private completedTurns(controller: DetourController) {
+    return controller
+      .getState()
+      .turns.filter((turn) => turn.status === "complete" && turn.answer.trim());
+  }
+
   private selectedAnswer(controller: DetourController): string | undefined {
-    const turns = controller.getState().turns;
-    const completed = [...turns].reverse().find((turn) => turn.status === "complete" && turn.answer.trim());
-    return completed?.answer;
+    const completed = this.completedTurns(controller);
+    if (completed.length === 0) return undefined;
+    const selected = completed.find((turn) => turn.id === this.selectedTurnId) ?? completed[completed.length - 1];
+    return selected?.answer;
+  }
+
+  /** Cycle the selected completed reply (the plan asks users to choose one). */
+  private selectTurn(controller: DetourController, direction: 1 | -1): void {
+    const completed = this.completedTurns(controller);
+    if (completed.length === 0) return;
+    const current = completed.findIndex((turn) => turn.id === this.selectedTurnId);
+    const index = current === -1 ? completed.length - 1 : current;
+    const nextIndex = (index + direction + completed.length) % completed.length;
+    this.selectedTurnId = completed[nextIndex]?.id;
+    this.refresh();
   }
 
   handleInput(data: string): void {
@@ -160,22 +125,27 @@ export class DetourPanel implements Component, Focusable {
       }
       return;
     }
-    if (matchesKey(data, "enter") || matchesKey(data, "return")) {
-      this.submit();
+    if (matchesKey(data, "ctrl+y")) {
+      void controller.retry();
+      this.refresh();
+      return;
+    }
+    if (matchesKey(data, "up")) {
+      this.selectTurn(controller, -1);
+      return;
+    }
+    if (matchesKey(data, "down")) {
+      this.selectTurn(controller, 1);
       return;
     }
 
-    if (this.input.handleInput(data)) {
-      this.refresh();
-      return;
-    }
-    if (this.input.insert(data)) {
-      this.refresh();
-    }
+    this.input.handleInput(data);
+    this.options.controller.setDraft(this.input.getValue());
+    if (this.status) this.status = "";
+    this.refresh();
   }
 
   render(width: number): string[] {
-    if (this.cachedLines && this.cachedWidth === width) return this.cachedLines;
     const { controller, theme } = this.options;
     const state: ControllerState = controller.getState();
     const lines: string[] = [];
@@ -196,7 +166,9 @@ export class DetourPanel implements Component, Focusable {
           ? "只读查询中"
           : state.run === "stopping"
             ? "停止中"
-            : "已回答";
+            : state.turns.length > 0
+              ? "已回答"
+              : "待命";
     const detourLabel = fg(state.run === "idle" ? "success" : "accent", runText);
 
     if (compact) {
@@ -216,19 +188,29 @@ export class DetourPanel implements Component, Focusable {
     if (state.background.notes.length > 0) {
       push(fg("dim", `说明 ${state.background.notes.join("；")}`));
     }
+    push(fg("dim", "只读片段会随问题发给模型服务"));
 
     push(fg("dim", "────────────────────────────────"));
 
     if (state.turns.length === 0) {
       push(fg("dim", "在下方输入问题，主线不会被中断。"));
     }
+    const completedIds = state.turns
+      .filter((turn) => turn.status === "complete" && turn.answer.trim())
+      .map((turn) => turn.id);
+    const activeTurnId =
+      this.selectedTurnId !== undefined && completedIds.includes(this.selectedTurnId)
+        ? this.selectedTurnId
+        : completedIds[completedIds.length - 1];
+
     for (const turn of state.turns) {
-      push(`${fg("accent", "问")} ${turn.question}`);
+      const selected = turn.id === activeTurnId;
+      push(`${fg("accent", "问")} ${selected ? fg("accent", "▸ ") : ""}${turn.question}`);
       if (turn.toolLog.length > 0) {
         push(fg("dim", `只读 ${turn.toolLog.join(" → ")}`));
       }
       if (turn.answer) {
-        push(`${fg("accent", "答")} ${turn.answer}`);
+        push(`${fg("accent", "答")} ${selected ? "▸ " : ""}${turn.answer}`);
       } else if (turn.error) {
         push(fg("error", `答 ${turn.error}`));
       } else if (state.currentTurnId === turn.id) {
@@ -257,15 +239,13 @@ export class DetourPanel implements Component, Focusable {
     }
 
     push(fg("dim", "────────────────────────────────"));
-    push(`${fg("accent", "追问")} ${this.input.render()}`);
-    push(fg("dim", "[返回主线 Esc] [编辑并带回 Ctrl+R] [停止回答 Ctrl+S] [结束支线 Ctrl+T]"));
+    const inputWidth = Math.max(10, width - 5);
+    const [inputLine] = this.input.render(inputWidth);
+    push(`${fg("accent", "追问")} ${inputLine ?? ""}`);
+    push(fg("dim", "[返回主线 Esc] [↑↓ 选择回答] [编辑并带回 Ctrl+R] [重试 Ctrl+Y] [停止回答 Ctrl+S] [结束支线 Ctrl+T]"));
 
     const border = theme.fg("border", "─".repeat(Math.max(0, Math.min(width, 78))));
-    const boxed = [border, ...lines, border];
-    this.cachedLines = boxed.map((line) => truncateToWidth(line, width));
-    this.cachedWidth = width;
-    return this.cachedLines;
+    return [border, ...lines, border].map((line) => truncateToWidth(line, width));
   }
 }
 
-export { LineBuffer };

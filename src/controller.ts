@@ -10,10 +10,9 @@
  * writing state, so late results from an old request or old session are dropped.
  */
 
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { RunnerSnapshot } from "./runner.ts";
 import type { Background } from "./context.ts";
-import type { DetourLimits } from "./types.ts";
-import { DEFAULT_LIMITS } from "./types.ts";
 
 export interface Owner {
   sessionId: string;
@@ -36,9 +35,10 @@ export interface RunnerLike {
   abort(): void;
   dispose(): void;
   getSnapshot(): RunnerSnapshot;
+  setOnUpdate(listener: ((snapshot: RunnerSnapshot) => void) | undefined): void;
 }
 
-export type RunnerFactory = (options: { initialMessages?: unknown[] }) => RunnerLike;
+export type RunnerFactory = (options: { initialMessages?: AgentMessage[] }) => RunnerLike;
 
 export interface ControllerState {
   owner: Owner;
@@ -46,6 +46,7 @@ export interface ControllerState {
   run: RunState;
   turns: DetourTurn[];
   currentTurnId: number | undefined;
+  /** Unsent follow-up input; kept across panel close/reopen. */
   draft: string;
   background: Background;
   snapshot: RunnerSnapshot;
@@ -62,11 +63,9 @@ export class DetourController {
   private disposed = false;
   private listeners = new Set<(state: ControllerState) => void>();
   private factory: RunnerFactory;
-  private limits: DetourLimits;
 
-  constructor(options: { owner: Owner; background: Background; factory: RunnerFactory; limits?: DetourLimits }) {
+  constructor(options: { owner: Owner; background: Background; factory: RunnerFactory }) {
     this.factory = options.factory;
-    this.limits = options.limits ?? DEFAULT_LIMITS;
     this.state = {
       owner: options.owner,
       viewOpen: false,
@@ -112,10 +111,6 @@ export class DetourController {
     this.setView(false);
   }
 
-  get isOpen(): boolean {
-    return this.state.viewOpen;
-  }
-
   get isGenerating(): boolean {
     return this.state.run === "generating" || this.state.run === "tool" || this.state.run === "stopping";
   }
@@ -124,7 +119,7 @@ export class DetourController {
     return this.disposed;
   }
 
-  private ensureRunner(initialMessages?: unknown[]): RunnerLike {
+  private ensureRunner(initialMessages?: AgentMessage[]): RunnerLike {
     if (!this.runner) {
       this.detourSeq++;
       this.runner = this.factory({ initialMessages });
@@ -167,7 +162,7 @@ export class DetourController {
       };
       this.emit();
     };
-    (runner as { onUpdate?: (snapshot: RunnerSnapshot) => void }).onUpdate = snapshotHandler;
+    runner.setOnUpdate(snapshotHandler);
 
     try {
       const result = await runner.ask(trimmed);
@@ -187,12 +182,6 @@ export class DetourController {
         error: result.error,
       };
       this.emit();
-      const pending = this.state.pendingQuestion;
-      if (pending) {
-        this.state = { ...this.state, pendingQuestion: undefined };
-        this.emit();
-        void this.ask(pending);
-      }
     } catch (error) {
       if (!this.isCurrent(detourId, requestId)) return;
       const message = error instanceof Error ? error.message : String(error);
@@ -200,6 +189,17 @@ export class DetourController {
       this.state = { ...this.state, run: "idle", currentTurnId: undefined, error: message };
       this.emit();
     }
+    this.drainPending(detourId);
+  }
+
+  /** Ask the question kept while the detour was busy, once the previous turn ended. */
+  private drainPending(detourId: number): void {
+    if (this.disposed || this.detourSeq !== detourId) return;
+    const pending = this.state.pendingQuestion;
+    if (!pending) return;
+    this.state = { ...this.state, pendingQuestion: undefined };
+    this.emit();
+    void this.ask(pending);
   }
 
   private isCurrent(detourId: number, requestId: number): boolean {
@@ -215,7 +215,7 @@ export class DetourController {
 
   /** Stop only the current detour request; completed turns are kept. */
   stop(): void {
-    if (!this.isGenerating) return;
+    if (this.state.run === "idle" || this.state.run === "stopping") return;
     this.state = { ...this.state, run: "stopping" };
     this.emit();
     this.runner?.abort();
@@ -228,9 +228,9 @@ export class DetourController {
   async retry(): Promise<void> {
     if (this.isGenerating || this.disposed) return;
     const last = this.state.turns.at(-1);
-    if (!last) return;
+    if (!last || last.status === "complete") return;
     const completed = this.state.turns.filter((turn) => turn.status === "complete");
-    const history: unknown[] = [];
+    const history: AgentMessage[] = [];
     for (const turn of completed) {
       history.push({ role: "user", content: [{ type: "text", text: turn.question }], timestamp: Date.now() });
       history.push({
@@ -253,6 +253,7 @@ export class DetourController {
 
   /** End the detour: stop the request, drop temporary state and clear the thread. */
   end(): void {
+    this.requestSeq++;
     this.disposeRunner();
     this.state = {
       ...this.state,
@@ -270,6 +271,7 @@ export class DetourController {
   private disposeRunner(): void {
     if (!this.runner) return;
     try {
+      this.runner.setOnUpdate(undefined);
       this.runner.dispose();
     } catch {
       // Disposing an already stopped runner is harmless.
@@ -280,19 +282,17 @@ export class DetourController {
   /** Destroy this controller on session switch, reload, new session or exit. */
   dispose(): void {
     if (this.disposed) return;
+    this.requestSeq++;
     this.disposed = true;
     this.disposeRunner();
     this.listeners.clear();
   }
 
   setDraft(text: string): void {
+    if (this.state.draft === text) return;
     this.state = { ...this.state, draft: text };
-    this.emit();
   }
 
-  getLimits(): DetourLimits {
-    return this.limits;
-  }
 }
 
 export type { RunnerSnapshot };
