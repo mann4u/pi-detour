@@ -37,7 +37,7 @@ describe("extension entry", () => {
   it("subscribes to session lifecycle and settled events", () => {
     const pi = new FakePi();
     detourExtension(pi as never);
-    for (const event of ["session_start", "session_shutdown", "session_before_switch", "agent_settled", "ui_prompt_start", "ui_prompt_end"]) {
+    for (const event of ["session_start", "session_shutdown", "agent_settled", "ui_prompt_start", "ui_prompt_end"]) {
       expect(pi.handlers.get(event)?.length ?? 0).toBeGreaterThan(0);
     }
   });
@@ -55,16 +55,17 @@ describe("extension entry", () => {
       sessionManager: { getSessionId: () => "session-1" },
     };
     await pi.commands.get("detour")?.handler("", ctx);
-    expect(notices.length).toBeGreaterThan(0);
+    expect(notices.some((notice) => notice.includes("交互式终端"))).toBe(true);
   });
 
   it("clears the runtime on session_shutdown without throwing", async () => {
     const pi = new FakePi();
     detourExtension(pi as never);
     const shutdown = pi.handlers.get("session_shutdown") ?? [];
-    for (const handler of shutdown) {
-      await handler({}, { mode: "tui", hasUI: true, ui: { setStatus: () => {}, notify: () => {} } });
-    }
-    expect(true).toBe(true);
+    expect(shutdown.length).toBeGreaterThan(0);
+    const ctx = { mode: "tui", hasUI: true, ui: { setStatus: () => {}, notify: () => {} } };
+    for (const handler of shutdown) await handler({}, ctx);
+    // Shutdown is idempotent: disposing an already-disposed runtime does not throw.
+    for (const handler of shutdown) await handler({}, ctx);
   });
 });

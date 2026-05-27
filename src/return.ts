@@ -60,8 +60,6 @@ export class InsertionGuard {
   }
 }
 
-export const defaultInsertionGuard = new InsertionGuard();
-
 /**
  * Edit a conclusion, confirm it, and insert it once into the main editor.
  * Returns "rejected" without touching the main draft when the session or
@@ -71,11 +69,11 @@ export async function insertConclusion(options: {
   ui: ReturnUi;
   context: ReturnContext;
   conclusion: string;
+  guard: InsertionGuard;
+  /** Confirmation id; a fresh one is allocated when omitted. */
   confirmationId?: number;
-  guard?: InsertionGuard;
 }): Promise<InsertResult> {
-  const { ui, context, conclusion } = options;
-  const guard = options.guard ?? defaultInsertionGuard;
+  const { ui, context, conclusion, guard } = options;
   const confirmationId = options.confirmationId ?? guard.next();
 
   if (context.currentSessionId() !== context.expectedSessionId) {

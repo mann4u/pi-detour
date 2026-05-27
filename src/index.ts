@@ -5,18 +5,18 @@
  * handlers that create and destroy the per-session detour controller.
  */
 
+import * as path from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Model, Api } from "@earendil-works/pi-ai";
 import { DetourController, type DetourTurn } from "./controller.ts";
-import { DetourRunner, type RunnerSnapshot } from "./runner.ts";
+import { DetourRunner } from "./runner.ts";
 import { DetourPanel, type PanelAction } from "./panel.ts";
-import { insertConclusion, type ReturnUi } from "./return.ts";
+import { InsertionGuard, insertConclusion, type ReturnUi } from "./return.ts";
 import {
   backgroundExceedsCapacity,
   buildDetourSystemPrompt,
   extractBackground,
-  renderBackground,
-  textOfContent,
+  trimBackgroundToInstruction,
   type Background,
 } from "./context.ts";
 import { createToolRuntime, createReadOnlyTools } from "./tools/query.ts";
@@ -25,6 +25,19 @@ import { DEFAULT_LIMITS } from "./types.ts";
 
 const EXTENSION_INSTANCE_ID = Math.floor(Math.random() * 1_000_000) + 1;
 const DEFAULT_SHORTCUT = "ctrl+shift+d";
+
+/** Dialog titles owned by this extension; they must not count as the main line waiting. */
+const DETOUR_DIALOG_TITLES = new Set([
+  "编辑并带回主线（确认后只插入一次）",
+  "确认插入以下结论？",
+  "背景超出模型容量",
+]);
+
+function isMainLinePrompt(event: { kind?: string; title?: string }): boolean {
+  if (event.kind === "custom") return false;
+  if (event.title && DETOUR_DIALOG_TITLES.has(event.title)) return false;
+  return true;
+}
 
 interface ExtensionRuntime {
   controller: DetourController | undefined;
@@ -35,6 +48,7 @@ interface ExtensionRuntime {
 }
 
 export default function detourExtension(pi: ExtensionAPI): void {
+  const insertionGuard = new InsertionGuard();
   const runtime: ExtensionRuntime = {
     controller: undefined,
     ownerSessionId: undefined,
@@ -72,7 +86,9 @@ export default function detourExtension(pi: ExtensionAPI): void {
     }
   }
 
-  function ensureController(ctx: ExtensionCommandContext | ExtensionContext): DetourController | undefined {
+  async function ensureController(
+    ctx: ExtensionCommandContext | ExtensionContext,
+  ): Promise<DetourController | undefined> {
     const sessionId = ctx.sessionManager.getSessionId();
     if (runtime.controller && runtime.ownerSessionId === sessionId && !runtime.controller.isDisposed) {
       return runtime.controller;
@@ -85,18 +101,21 @@ export default function detourExtension(pi: ExtensionAPI): void {
       return undefined;
     }
     ensureScope(ctx);
-    const background = buildBackground(ctx);
+    let background = buildBackground(ctx);
 
     if (backgroundExceedsCapacity(background, model.contextWindow ?? 0)) {
-      ctx.ui.notify("pi-detour：继承的背景超出模型容量，请精简后重试或取消", "warning");
-      return undefined;
+      const keep = await ctx.ui.confirm("背景超出模型容量", "是否只保留当前指令继续？");
+      if (!keep || !background.currentInstruction) {
+        ctx.ui.notify("pi-detour：继承的背景超出模型容量，已取消", "warning");
+        return undefined;
+      }
+      background = trimBackgroundToInstruction(background);
     }
 
     runtime.ownerSessionId = sessionId;
     const controller = new DetourController({
       owner: { sessionId, instanceId: EXTENSION_INSTANCE_ID },
       background,
-      limits: DEFAULT_LIMITS,
       factory: ({ initialMessages }) => {
         const toolScope = runtime.scope;
         const toolRuntime = createToolRuntime(toolScope, DEFAULT_LIMITS);
@@ -135,75 +154,88 @@ export default function detourExtension(pi: ExtensionAPI): void {
     };
   }
 
+  function projectLabel(): string {
+    if (!runtime.scope) return "未确认";
+    return path.basename(runtime.scope.root) || "项目";
+  }
+
   async function openPanel(ctx: ExtensionCommandContext | ExtensionContext, controller: DetourController): Promise<void> {
     if (ctx.mode !== "tui") {
       ctx.ui.notify("pi-detour 需要交互式终端（TUI）模式", "warning");
       return;
     }
-    controller.openView();
-    let result: { action: PanelAction; text?: string } | undefined;
-    try {
-      const projectLabel = runtime.scope ? runtime.scope.root.split("/").at(-1) ?? "项目" : "未确认";
-      result = await ctx.ui.custom<{ action: PanelAction; text?: string } | undefined>(
-        (tui, theme, keybindings, done) =>
-          new DetourPanel({
-            controller,
-            tui,
-            theme,
-            keybindings,
-            done,
-            mainBusy: () => !ctx.isIdle(),
-            mainNeedsInput: () => runtime.mainNeedsInput,
-            projectLabel,
-          }),
-        { overlay: true, overlayOptions: { anchor: "center", width: "80%", maxHeight: "70%" } },
-      );
-    } finally {
-      controller.closeView();
-    }
-
-    if (!result || result.action === "close") {
-      if (controller.isGenerating) {
-        ctx.ui.setStatus("pi-detour", "支线回答仍在生成，重新打开可继续查看");
-      } else {
-        ctx.ui.setStatus("pi-detour", undefined);
+    for (;;) {
+      controller.openView();
+      let result: { action: PanelAction; text?: string } | undefined;
+      try {
+        result = await ctx.ui.custom<{ action: PanelAction; text?: string } | undefined>(
+          (tui, theme, _keybindings, done) => {
+            const panel = new DetourPanel({
+              controller,
+              tui,
+              theme,
+              done,
+              mainBusy: () => !ctx.isIdle(),
+              mainNeedsInput: () => runtime.mainNeedsInput,
+              projectLabel: projectLabel(),
+            });
+            return panel;
+          },
+          { overlay: true, overlayOptions: { anchor: "center", width: "80%", maxHeight: "70%" } },
+        );
+      } finally {
+        controller.closeView();
       }
-      return;
-    }
 
-    if (result.action === "end") {
-      controller.end();
-      ctx.ui.setStatus("pi-detour", undefined);
-      return;
-    }
+      if (!result || result.action === "close") {
+        if (controller.isGenerating) {
+          ctx.ui.setStatus("pi-detour", "支线回答仍在生成，重新打开可继续查看");
+        } else {
+          ctx.ui.setStatus("pi-detour", undefined);
+        }
+        return;
+      }
 
-    if (result.action === "insert") {
-      const conclusion = result.text ?? selectedConclusion(controller) ?? "";
-      const inserted = await insertConclusion({
-        ui: makeReturnUi(ctx),
-        conclusion,
-        context: {
-          expectedSessionId: controller.getState().owner.sessionId,
-          expectedInstanceId: controller.getState().owner.instanceId,
-          currentSessionId: () => ctx.sessionManager.getSessionId(),
-          currentInstanceId: () => EXTENSION_INSTANCE_ID,
-          editorReady: () => ctx.hasUI && ctx.mode === "tui",
-        },
-      });
-      if (inserted.status === "inserted") {
+      if (result.action === "end") {
+        controller.end();
+        disposeController();
         ctx.ui.setStatus("pi-detour", undefined);
         return;
       }
-      if (inserted.status === "cancelled") {
-        await openPanel(ctx, controller);
-        return;
+
+      if (result.action === "insert") {
+        const conclusion = result.text ?? selectedConclusion(controller) ?? "";
+        const inserted = await insertConclusion({
+          ui: makeReturnUi(ctx),
+          conclusion,
+          context: {
+            expectedSessionId: controller.getState().owner.sessionId,
+            expectedInstanceId: controller.getState().owner.instanceId,
+            currentSessionId: () => ctx.sessionManager.getSessionId(),
+            currentInstanceId: () => EXTENSION_INSTANCE_ID,
+            editorReady: () => ctx.hasUI && ctx.mode === "tui",
+          },
+          guard: insertionGuard,
+        });
+        if (inserted.status === "inserted") {
+          ctx.ui.setStatus("pi-detour", undefined);
+          return;
+        }
+        if (inserted.status === "rejected" && (inserted.reason === "session-changed" || inserted.reason === "instance-changed")) {
+          return;
+        }
+        // Cancelled or still in the same session: reopen the panel with the text kept.
+        continue;
       }
-      ctx.ui.notify(inserted.reason, "warning");
     }
   }
 
   async function runDetour(ctx: ExtensionCommandContext | ExtensionContext, argument?: string): Promise<void> {
-    const controller = ensureController(ctx);
+    if (ctx.mode !== "tui") {
+      ctx.ui.notify("pi-detour 需要交互式终端（TUI）模式", "warning");
+      return;
+    }
+    const controller = await ensureController(ctx);
     if (!controller) return;
     const initial = argument?.trim();
     if (initial) {
@@ -239,21 +271,12 @@ export default function detourExtension(pi: ExtensionAPI): void {
     runtime.scopeError = undefined;
   });
 
-  pi.on("session_before_switch", async () => {
-    // 转换未成功前不释放：取消切换时支线仍保留，成功切换后由 session_shutdown 销毁。
-    return undefined;
+  pi.on("ui_prompt_start", async (event) => {
+    if (isMainLinePrompt(event)) runtime.mainNeedsInput = true;
   });
 
-  pi.on("ui_prompt_start", async () => {
-    runtime.mainNeedsInput = true;
-  });
-
-  pi.on("ui_prompt_end", async () => {
-    runtime.mainNeedsInput = false;
-  });
-
-  pi.on("model_select", async () => {
-    // 当前支线期间模型固定，只在下一次新建支线时沿用主线模型。
+  pi.on("ui_prompt_end", async (event) => {
+    if (isMainLinePrompt(event)) runtime.mainNeedsInput = false;
   });
 
   pi.on("agent_settled", async () => {
@@ -261,6 +284,3 @@ export default function detourExtension(pi: ExtensionAPI): void {
   });
 }
 
-export { EXTENSION_INSTANCE_ID, DEFAULT_SHORTCUT };
-export type { ReturnUi, RunnerSnapshot };
-export { textOfContent, renderBackground };

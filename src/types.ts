@@ -25,6 +25,3 @@ export const DEFAULT_LIMITS: DetourLimits = {
   maxMatches: 30,
   maxScanMs: 3000,
 };
-
-export type ToolName = "ls" | "find" | "grep" | "read";
-export const READ_ONLY_TOOLS: readonly ToolName[] = ["ls", "find", "grep", "read"];
