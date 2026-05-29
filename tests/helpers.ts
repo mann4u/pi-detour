@@ -96,26 +96,6 @@ export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** Wait until predicate is true or fail after `timeoutMs`. */
-export async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await sleep(5);
-  }
-  throw new Error("waitFor timed out");
-}
-
-/** Build a tool-call AssistantMessage (for runner tool loop tests). */
-export function toolCallMessage(name: string, args: JsonObject, id = "call-1"): AssistantMessage {
-  return baseAssistant({
-    content: [{ type: "toolCall", id, name, arguments: args }],
-    stopReason: "toolUse",
-  });
-}
-
-export { baseAssistant };
-
 /** A controlled stream that emits one tool call and ends with stopReason toolUse. */
 export function toolCallStream(name: string, args: JsonObject, id = "call-1"): AssistantMessageEventStream {
   const stream = createAssistantMessageEventStream();
