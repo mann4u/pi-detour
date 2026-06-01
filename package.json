@@ -1,12 +1,18 @@
 {
   "name": "pi-detour",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Parallel side conversation (detour) extension for Pi: ask without interrupting the main task",
   "type": "module",
   "license": "MIT",
-  "keywords": ["pi-package", "pi-extension", "pi-coding-agent"],
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi-coding-agent"
+  ],
   "pi": {
-    "extensions": ["./src/index.ts"]
+    "extensions": [
+      "./src/index.ts"
+    ]
   },
   "scripts": {
     "test": "vitest --run",
@@ -26,6 +32,26 @@
     "@earendil-works/pi-tui": "1.10.0",
     "typebox": "1.4.10",
     "typescript": "5.9.3",
-    "vitest": "5.1.2"
+    "vitest": "5.1.2",
+    "@types/node": "^26.6.12"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "src",
+    "docs",
+    "examples",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mann4u/pi-detour.git"
+  },
+  "homepage": "https://github.com/mann4u/pi-detour#readme",
+  "bugs": {
+    "url": "https://github.com/mann4u/pi-detour/issues"
   }
 }
