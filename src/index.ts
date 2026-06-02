@@ -33,8 +33,9 @@ const DETOUR_DIALOG_TITLES = new Set([
   "背景超出模型容量",
 ]);
 
-function isMainLinePrompt(event: { kind?: string; title?: string }): boolean {
-  if (event.kind === "custom") return false;
+function isMainLinePrompt(event: { kind?: string; title?: string }, controller: DetourController | undefined): boolean {
+  // Our own panel is a custom component; other extensions' custom prompts still count.
+  if (event.kind === "custom") return controller?.getState().viewOpen !== true;
   if (event.title && DETOUR_DIALOG_TITLES.has(event.title)) return false;
   return true;
 }
@@ -155,7 +156,7 @@ export default function detourExtension(pi: ExtensionAPI): void {
   }
 
   function projectLabel(): string {
-    if (!runtime.scope) return "未确认";
+    if (!runtime.scope) return "未确认（文件工具已关闭）";
     return path.basename(runtime.scope.root) || "项目";
   }
 
@@ -259,24 +260,27 @@ export default function detourExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    disposeController();
     runtime.mainNeedsInput = false;
     runtime.scope = undefined;
     runtime.scopeError = undefined;
     runtime.ownerSessionId = ctx.sessionManager.getSessionId();
   });
 
-  pi.on("session_shutdown", async () => {
+  pi.on("session_shutdown", async (_event, ctx) => {
     disposeController();
+    runtime.mainNeedsInput = false;
     runtime.scope = undefined;
     runtime.scopeError = undefined;
+    ctx.ui.setStatus("pi-detour", undefined);
   });
 
   pi.on("ui_prompt_start", async (event) => {
-    if (isMainLinePrompt(event)) runtime.mainNeedsInput = true;
+    if (isMainLinePrompt(event, runtime.controller)) runtime.mainNeedsInput = true;
   });
 
   pi.on("ui_prompt_end", async (event) => {
-    if (isMainLinePrompt(event)) runtime.mainNeedsInput = false;
+    if (isMainLinePrompt(event, runtime.controller)) runtime.mainNeedsInput = false;
   });
 
   pi.on("agent_settled", async () => {
