@@ -36,12 +36,13 @@ describe("public project hygiene", () => {
     }
   });
 
-  it("keeps public docs free of local paths and personal model settings", () => {
+  it("keeps public docs free of local paths and records license sources", () => {
     const docs = ["README.md", "docs/environment.md", "docs/usage.md", "docs/limits.md", "docs/context.md", "docs/acceptance.md"];
     for (const name of docs) {
       const text = fs.readFileSync(name, "utf8");
       expect(text.includes("/Users/"), name).toBe(false);
-      expect(/magpie|deepseek-flash/i.test(text), name).toBe(false);
+      expect(/sk-[A-Za-z0-9]{8,}/.test(text), name).toBe(false);
     }
+    expect(fs.readFileSync("docs/environment.md", "utf8")).toContain("许可证来源");
   });
 });
