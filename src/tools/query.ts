@@ -20,6 +20,9 @@ import {
   type WalkEntry,
 } from "./scope.ts";
 
+/** Files above this size are skipped by grep and reported as incomplete. */
+export const MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024;
+
 export interface ToolRuntime {
   scope: ProjectScope | undefined;
   limits: DetourLimits;
@@ -154,16 +157,25 @@ export function readFileRange(
   };
 }
 
-/** Search text in admitted files with bounded scanning time. */
+export interface SearchResult {
+  matches: string[];
+  truncated: boolean;
+  skippedLarge: boolean;
+  timedOut: boolean;
+  aborted: boolean;
+}
+
+/** Search text in admitted files with bounded scanning time and file size. */
 function searchText(
   scope: ProjectScope,
   start: string,
   pattern: RegExp,
   limits: DetourLimits,
   options: { deadline: number; glob?: RegExp; signal?: AbortSignal },
-): { matches: string[]; truncated: boolean; timedOut: boolean; aborted: boolean } {
+): SearchResult {
   const matches: string[] = [];
   let truncated = false;
+  let skippedLarge = false;
 
   const result = walkScope(scope, start, {
     deadline: options.deadline,
@@ -171,6 +183,16 @@ function searchText(
     onEntry: (entry) => {
       if (options.glob && !options.glob.test(entry.relative)) return;
       if (!isRegularFile(entry.absolute)) return;
+      let size: number;
+      try {
+        size = fs.statSync(entry.absolute).size;
+      } catch {
+        return;
+      }
+      if (size > MAX_SEARCH_FILE_BYTES) {
+        skippedLarge = true;
+        return;
+      }
       let buffer: Buffer;
       try {
         buffer = fs.readFileSync(entry.absolute);
@@ -180,6 +202,10 @@ function searchText(
       if (isBinary(buffer)) return;
       const lines = buffer.toString("utf8").split("\n");
       for (let i = 0; i < lines.length; i++) {
+        if (i % 512 === 0 && (options.signal?.aborted || Date.now() > options.deadline)) {
+          truncated = true;
+          return false;
+        }
         const line = lines[i] as string;
         if (!pattern.test(line)) continue;
         matches.push(`${entry.relative}:${i + 1}: ${line.slice(0, 200).trimEnd()}`);
@@ -192,7 +218,7 @@ function searchText(
     },
   });
 
-  return { matches, truncated, timedOut: result.timedOut, aborted: result.aborted };
+  return { matches, truncated, skippedLarge, timedOut: result.timedOut, aborted: result.aborted };
 }
 
 function compilePattern(pattern: string, options: { ignoreCase?: boolean; literal?: boolean } = {}): RegExp {
@@ -339,7 +365,7 @@ export function createReadOnlyTools(runtime: ToolRuntime): AgentTool<any>[] {
           glob: params.glob ? compileGlob(params.glob) : undefined,
           signal,
         });
-        const header = `匹配 ${result.matches.length} 处${result.truncated ? "（结果可能不完整）" : ""}${result.timedOut ? "（扫描超时，结果不完整）" : ""}${result.aborted ? "（已停止，结果不完整）" : ""}`;
+        const header = `匹配 ${result.matches.length} 处${result.truncated ? "（结果可能不完整）" : ""}${result.skippedLarge ? "（部分文件过大已跳过，结果不完整）" : ""}${result.timedOut ? "（扫描超时，结果不完整）" : ""}${result.aborted ? "（已停止，结果不完整）" : ""}`;
         const text = `${header}${result.matches.length ? `\n${result.matches.join("\n")}` : ""}\n${noteLimits(runtime)}`;
         return textResult(text, result);
       } catch (error) {

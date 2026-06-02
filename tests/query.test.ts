@@ -169,6 +169,18 @@ describe("read-only tools", () => {
     void runtime;
   });
 
+  it("skips oversized files in grep and marks the result incomplete", async () => {
+    const { dir, runtime } = makeProject();
+    const big = "needle-token\n" + "x".repeat(2 * 1024 * 1024 + 16);
+    writeFile(dir, "huge.txt", big);
+    writeFile(dir, "small.txt", "needle-token\n");
+    const tools = createReadOnlyTools(runtime);
+    const text = await textOf(tool(tools, "grep").execute("c1", { pattern: "needle-token" }, undefined, undefined));
+    expect(text).toContain("small.txt:1");
+    expect(text).not.toContain("huge.txt");
+    expect(text).toContain("过大已跳过");
+  });
+
   it("turns off file tools when the project root cannot be confirmed", async () => {
     const runtime = createToolRuntime(undefined, DEFAULT_LIMITS);
     const tools = createReadOnlyTools(runtime);
